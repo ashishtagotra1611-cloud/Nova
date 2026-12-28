@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Nova voice assistant</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef3f6;--ink:#102a38;--card:#fff;--hi:#0b7a75;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1f2a;--ink:#e3eef2;--card:#17303f;--hi:#5fd3c4;--on:#06201e}}
+body{margin:0 auto;max-width:28rem;padding:1.25rem;background:var(--bg);color:var(--ink);font:1rem/1.5 system-ui,sans-serif;text-align:center}
+#orb{width:10rem;height:10rem;border-radius:50%;border:.6rem solid var(--hi);background:var(--card);color:var(--ink);font:600 1.2rem system-ui;cursor:pointer;margin:1rem}
+#orb.on{animation:p 1.6s ease-in-out infinite}#orb.awake{background:var(--hi);color:var(--on)}
+@keyframes p{50%{box-shadow:0 0 0 1rem rgba(11,122,117,.25)}}
+@media(prefers-reduced-motion:reduce){#orb.on{animation:none}}
+input,button.b{font:inherit;padding:.6rem;border-radius:.5rem;border:1px solid var(--hi);background:var(--card);color:var(--ink)}
+form{display:flex;gap:.5rem;margin:.5rem 0}input{flex:1;min-width:0}
+#log{text-align:left}#log p{background:var(--card);padding:.5rem .75rem;border-radius:.5rem;overflow-wrap:anywhere}
+a{color:var(--hi)}
+</style>
+</head>
+<body>
+<h1>Nova</h1>
+<button id="orb">Start</button>
+<p id="status">Tap Start, then say “Hi Nova”.</p>
+<form id="typed"><input id="cmd" placeholder="Or type a command" aria-label="Command"><button class="b">Run</button></form>
+<form id="lock"><input id="pass" type="password" placeholder="Passphrase for notes (8+ characters)" aria-label="Passphrase"><button class="b">Unlock</button></form>
+<p><small>Say: help, open YouTube, search …, navigate to …, call 98…, message 91… saying …, set timer 5 minutes, note …, read notes, time, battery, self check, stop listening.</small></p>
+<div id="log" aria-live="polite"></div>
+<script>
+const $=id=>document.getElementById(id);
+let rec,on=false,speaking=false,awakeUntil=0,key=null,salt=null,fails=0,blockedUntil=0;
+
+function show(text,url){
+  const p=document.createElement('p');p.textContent=text;
+  if(url){const a=document.createElement('a');a.href=url;a.target='_blank';a.rel='noopener';a.textContent=' Tap to open';p.append(a)}
+  $('log').prepend(p);
+}
+function say(text,url){
+  show('Nova: '+text,url);
+  if(!window.speechSynthesis)return;
+  speaking=true;if(rec)try{rec.abort()}catch(e){}
+  const u=new SpeechSynthesisUtterance(text);
+  u.volume=(new Date().getHours()>=22||new Date().getHours()<7)?0.4:1; // quieter at night
+  u.onend=u.onerror=()=>{speaking=false;listen()};
+  speechSynthesis.speak(u);
+}
+function open_(url,label){
+  const w=window.open(url,'_blank');
+  if(w){w.opener=null;say('Opening '+label)}else say(label+' is ready.',url);
+}
+
+const b64=a=>btoa(String.fromCharCode(...new Uint8Array(a)));
+const un=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const load=()=>{try{return JSON.parse(localStorage.getItem('nova'))}catch(e){return null}};
+async function derive(pass,s){
+  const base=await crypto.subtle.importKey('raw',new TextEncoder().encode(pass),'PBKDF2',false,['deriveKey']);
+  return crypto.subtle.deriveKey({name:'PBKDF2',salt:s,iterations:600000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+}
+async function readNotes(k){
+  const d=load();if(!d)return[];
+  const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:un(d.iv)},k,un(d.data));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+async function saveNotes(list){
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(JSON.stringify(list)));
+  localStorage.setItem('nova',JSON.stringify({salt:b64(salt),iv:b64(iv),data:b64(data)}));
+}
+$('lock').onsubmit=async e=>{
+  e.preventDefault();
+  if(Date.now()<blockedUntil)return say('Locked after too many wrong tries. Wait five minutes.');
+  const pass=$('pass').value;$('pass').value='';
+  if(pass.length<8)return say('Use at least 8 characters.');
+  try{
+    const d=load(),s=d?un(d.salt):crypto.getRandomValues(new Uint8Array(16)),k=await derive(pass,s);
+    await readNotes(k);key=k;salt=s;fails=0;say('Notes unlocked.');
+  }catch(err){
+    if(++fails>=5){blockedUntil=Date.now()+300000;fails=0}
+    say('Could not unlock. Check the passphrase.');
+  }
+};
+
+async function run(c){
+  c=c.trim().replace(/[.?!]$/,'');const l=c.toLowerCase();let m;
+  show('You: '+c);
+  const q=encodeURIComponent;
+  if(l==='help')say('Try: open YouTube, search weather, set timer 5 minutes, or note buy milk.');
+  else if(m=l.match(/^open (youtube|google|gmail|whatsapp|instagram|facebook)$/))open_({youtube:'https://youtube.com',google:'https://google.com',gmail:'https://mail.google.com',whatsapp:'https://web.whatsapp.com',instagram:'https://instagram.com',facebook:'https://facebook.com'}[m[1]],m[1]);
+  else if(m=c.match(/^search (?:for )?(.+)/i))open_('https://www.google.com/search?q='+q(m[1]),'search');
+  else if(m=c.match(/^navigate to (.+)/i))open_('https://www.google.com/maps/dir/?api=1&destination='+q(m[1]),'directions');
+  else if(m=l.match(/^call ([+\d][\d\s-]+)$/))say('Call ready.','tel:'+m[1].replace(/[\s-]/g,''));
+  else if(m=c.match(/^message ([+\d][\d\s-]+) saying (.+)/i))open_('https://wa.me/'+m[1].replace(/\D/g,'')+'?text='+q(m[2]),'message draft');
+  else if(m=l.match(/timer (?:for )?(\d+) (second|minute|hour)/)){
+    setTimeout(()=>say('Your timer is done.'),m[1]*{second:1e3,minute:6e4,hour:36e5}[m[2]]);
+    say('Timer set for '+m[1]+' '+m[2]+(m[1]==='1'?'':'s')+'. Keep this page open.');
+  }
+  else if(/^(note |read notes|delete notes)/.test(l)){
+    if(!key)return say('Unlock your notes with your passphrase first.');
+    try{
+      const list=await readNotes(key);
+      if(l==='read notes')say(list.join('. ')||'You have no notes.');
+      else if(l==='delete notes'){await saveNotes([]);say('Notes deleted.')}
+      else if(l.startsWith('note ')){await saveNotes([...list,c.slice(5)]);say('Saved and encrypted.')}
+      else say('Say note, read notes, or delete notes.');
+    }catch(e){say('The notes could not be read or saved.')}
+  }
+  else if(l.includes('time'))say('It is '+new Date().toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}));
+  else if(l.includes('battery')){
+    if(!navigator.getBattery)return say('This browser hides battery level.');
+    const b=await navigator.getBattery();say('Battery is at '+Math.round(b.level*100)+' percent.');
+  }
+  else if(/^self[- ]check$/.test(l)){
+    let store=true;try{localStorage.setItem('t','1');localStorage.removeItem('t')}catch(e){store=false}
+    const bad=[!(window.SpeechRecognition||window.webkitSpeechRecognition)&&'voice input',!window.speechSynthesis&&'speech output',!store&&'storage',!(window.crypto&&crypto.subtle)&&'encryption',!navigator.onLine&&'internet'].filter(Boolean);
+    say(bad.length?'Problems with: '+bad.join(', '):'All basic checks passed.');
+  }
+  else if(l==='stop listening'){stop();say('Stopped.')}
+  else say('I do not know that command yet. Say help.');
+}
+
+function listen(){if(on&&!speaking&&rec)try{rec.start()}catch(e){}}
+function stop(){on=false;if(rec)rec.abort();$('orb').className='';$('orb').textContent='Start';$('status').textContent='Not listening.'}
+$('orb').onclick=()=>{
+  if(on)return stop();
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR)return say('Voice input does not work in this browser. Use Chrome, or type.');
+  rec=new SR();rec.lang='en-IN';rec.continuous=true;
+  rec.onresult=e=>{
+    if(speaking)return;
+    let t=e.results[e.results.length-1][0].transcript.trim();
+    const w=t.match(/\b(?:hi|hey)[, ]+(?:nova|noah)\b[,.!]?\s*(.*)/i);
+    if(w){awakeUntil=Date.now()+10000;if(!w[1]){$('orb').classList.add('awake');return say('Yes?')}t=w[1]}
+    else if(Date.now()>awakeUntil)return;
+    awakeUntil=0;$('orb').classList.remove('awake');run(t);
+  };
+  rec.onerror=e=>{if(['not-allowed','service-not-allowed','audio-capture'].includes(e.error)){stop();say('Microphone is blocked or missing. Allow it in browser settings.')}};
+  rec.onend=()=>setTimeout(listen,400); // restarts itself when the browser drops the mic
+  on=true;$('orb').className='on';$('orb').textContent='Stop';$('status').textContent='Listening for “Hi Nova”.';listen();
+};
+$('typed').onsubmit=e=>{e.preventDefault();const v=$('cmd').value;$('cmd').value='';if(v.trim())run(v)};
+</script>
+</body>
+</html>
